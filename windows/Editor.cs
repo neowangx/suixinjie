@@ -23,7 +23,7 @@ namespace Suixinjie
         }
 
         private static readonly string[] ToolNames = { "矩形", "椭圆", "箭头", "画笔", "马赛克", "文字", "表情" };
-        private static readonly string[] ToolIcons = { "□", "◯", "↗", "✎", "▦", "A", "☺" };
+        private static readonly string[] ToolIcons = { "□", "◯", "↗", "✎", "▦", "文字", "☺" };
         private static readonly Color[] Colors =
         {
             Color.FromArgb(255, 61, 64), Color.DarkOrange, Color.Gold, Color.MediumSeaGreen,
@@ -34,7 +34,7 @@ namespace Suixinjie
         private static readonly Color Surface = Color.FromArgb(26, 33, 43);
         private static readonly Color Secondary = Color.FromArgb(56, 71, 89);
         private static readonly Color Active = Color.FromArgb(56, 85, 126);
-        private static readonly Color Primary = Color.FromArgb(41, 89, 173);
+        private static readonly Color Primary = Color.FromArgb(128, 199, 255);
         private static readonly Color Accent = Color.FromArgb(54, 117, 204);
         private const int ButtonSize = 44;
 
@@ -111,11 +111,17 @@ namespace Suixinjie
                 toolButtons[i] = AddButton(group, ToolIcons[i], ToolNames[i], () =>
                 {
                     FinishText();
+                    var area = selectedRectangle is int index ? marks[index].Bounds : selection;
                     selectedRectangle = null;
                     tool = selected;
                     UpdateToolbar();
                     Cursor = tool == Tool.Text ? Cursors.IBeam : Cursors.Cross;
-                });
+                    if (tool == Tool.Text)
+                    {
+                        int x = area.Left + Math.Max(Pixels(8), (area.Width - Pixels(240)) / 2);
+                        StartText(new Point(x, area.Top + area.Height / 2 - Pixels(10)), null);
+                    }
+                }, selected == Tool.Text ? 76 : ButtonSize, label: selected == Tool.Text);
             }
             drawingRow.Controls.AddRange(new Control[] { shapes, otherTools });
             toolsRow.Controls.AddRange(new Control[] { drawingRow, history });
@@ -123,19 +129,16 @@ namespace Suixinjie
             redoButton = AddButton(history, "↷", "重做（Ctrl+Y）", Redo);
             if (mode == CaptureMode.Region) AddButton(history, "⌗", "重选", ResetSelection);
             AddButton(history, "×", "取消（Esc）", Close);
-            var save = AddButton(output, "保存到本地…", "保存到本地（Ctrl+S）", () => Complete(true), 130, label: true);
-            save.BackColor = Secondary;
-            var copy = AddButton(output, "复制到剪贴板", "复制到剪贴板（Enter）", () => Complete(false), 136, label: true);
-            copy.BackColor = Primary;
+            AddOutputButton(output, save: true);
+            AddOutputButton(output, save: false);
 
             for (int i = 0; i < colorButtons.Length; i++)
             {
                 var index = i;
                 colorButtons[i] = AddButton(colorRow, "●", ColorNames[i], () =>
                 {
-                    FinishText();
                     colorIndex = index;
-                    UpdateToolbar();
+                    UpdateTextStyle();
                 }, 36, height: 36);
                 colorButtons[i].ForeColor = Colors[i];
             }
@@ -154,9 +157,8 @@ namespace Suixinjie
                 var label = new[] { "小", "中", "大" }[i];
                 sizeButtons[i] = AddButton(sizeRow, label, label + "尺寸", () =>
                 {
-                    FinishText();
                     sizeIndex = index;
-                    UpdateToolbar();
+                    UpdateTextStyle();
                 }, 36, label: true, height: 36);
             }
             optionsRow.Controls.AddRange(new Control[] { colorRow, stampRow, sizeRow });
@@ -168,6 +170,48 @@ namespace Suixinjie
         }
 
         private int Pixels(int logical) => (int)Math.Round(logical * scale);
+
+        private void AddOutputButton(Control parent, bool save)
+        {
+            var button = AddButton(parent, save ? "保存到本地…" : "复制到剪贴板",
+                                   save ? "保存到本地（Ctrl+S）" : "复制到剪贴板（Enter）",
+                                   () => Complete(save), save ? 124 : 136, label: true);
+            if (!save) button.Margin = new Padding(Pixels(8), Pixels(2), Pixels(2), Pixels(2));
+            button.BackColor = save ? Color.FromArgb(45, 52, 61) : Primary;
+            button.ForeColor = save ? Color.White : Color.FromArgb(10, 36, 61);
+            button.FlatAppearance.MouseOverBackColor = save ? Secondary : Color.FromArgb(159, 214, 255);
+            button.FlatAppearance.MouseDownBackColor = save ? Active : Color.FromArgb(99, 176, 238);
+            button.Cursor = Cursors.Hand;
+            using var outline = new GraphicsPath();
+            int d = Pixels(18), right = button.Width - d, bottom = button.Height - d;
+            outline.AddArc(0, 0, d, d, 180, 90);
+            outline.AddArc(right, 0, d, d, 270, 90);
+            outline.AddArc(right, bottom, d, d, 0, 90);
+            outline.AddArc(0, bottom, d, d, 90, 90);
+            outline.CloseFigure();
+            button.Region = new Region(outline);
+            button.Padding = new Padding(Pixels(22), 0, 0, 0);
+            button.Paint += (sender, args) =>
+            {
+                var g = args.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.ScaleTransform(scale, scale);
+                g.TranslateTransform(12, 14);
+                using var pen = new Pen(button.ForeColor, 1.5f) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round };
+                if (save)
+                {
+                    g.DrawLine(pen, 8, 0, 8, 12);
+                    g.DrawLines(pen, new[] { new Point(3, 7), new Point(8, 12), new Point(13, 7) });
+                    g.DrawLine(pen, 2, 15, 14, 15);
+                }
+                else
+                {
+                    g.DrawRectangle(pen, 1, 4, 10, 12);
+                    g.DrawLines(pen, new[] { new Point(5, 3), new Point(5, 0), new Point(15, 0),
+                                             new Point(15, 12), new Point(12, 12) });
+                }
+            };
+        }
 
         private static FlowLayoutPanel Row(FlowDirection direction = FlowDirection.LeftToRight) =>
             new FlowLayoutPanel
@@ -229,6 +273,7 @@ namespace Suixinjie
                 else y = Math.Max(0, ClientSize.Height - height - margin);
                 toolbar.Location = new Point(x, y);
                 toolbar.BringToFront();
+                PositionTextEditor();
             }
             Invalidate();
         }
@@ -483,7 +528,7 @@ namespace Suixinjie
                     FinishText(commit: keyData == Keys.Enter);
                     return true;
                 }
-                if (textBox.Focused) return base.ProcessCmdKey(ref message, keyData);
+                if (textBox.Focused && keyData != (Keys.Control | Keys.S)) return base.ProcessCmdKey(ref message, keyData);
             }
             switch (keyData)
             {
@@ -532,9 +577,39 @@ namespace Suixinjie
             textBox = box;
             editingTextIndex = index;
             Controls.Add(box);
-            box.BringToFront();
+            PositionTextEditor();
             box.Focus();
             Invalidate();
+        }
+
+        private void PositionTextEditor()
+        {
+            if (textBox == null) return;
+            if (toolbar.Bounds.IntersectsWith(textBox.Bounds))
+            {
+                int margin = Pixels(8);
+                if (textBox.Top >= toolbar.Height + 2 * margin)
+                    toolbar.Top = textBox.Top - toolbar.Height - margin;
+                else if (textBox.Bottom + toolbar.Height + 2 * margin <= ClientSize.Height)
+                    toolbar.Top = textBox.Bottom + margin;
+            }
+            textBox.BringToFront();
+        }
+
+        private void UpdateTextStyle()
+        {
+            if (textBox != null && editingTextIndex == null)
+            {
+                var previousFont = editingFont;
+                editingFont = Mark.TextFont(sizeIndex);
+                textBox.Font = editingFont;
+                previousFont.Dispose();
+                textBox.ForeColor = Colors[colorIndex];
+                textBox.Top = Math.Max(selection.Top, Math.Min(textBox.Top, selection.Bottom - textBox.Height));
+                textBox.Focus();
+            }
+            else FinishText();
+            UpdateToolbar();
         }
 
         private void FinishText(bool commit = true)
@@ -552,7 +627,11 @@ namespace Suixinjie
             editingFont = null;
             Focus();
             Invalidate();
-            if (!commit || text.Length == 0) return;
+            if (!commit || text.Length == 0)
+            {
+                UpdateToolbar();
+                return;
+            }
             if (index is int existing)
             {
                 if (text != marks[existing].Text) ReplaceMark(existing, marks[existing].WithText(text));

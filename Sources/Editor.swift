@@ -125,6 +125,28 @@ private final class EditorToolbarButton: NSButton {
         refreshBackground()
     }
 
+    override func draw(_ dirtyRect: NSRect) {
+        guard imagePosition == .imageLeft, let image, let font else {
+            super.draw(dirtyRect)
+            return
+        }
+        let ink = contentTintColor ?? .white
+        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: ink]
+        let size = title.size(withAttributes: attributes)
+        let gap: CGFloat = 7
+        let x = ((bounds.width - image.size.width - gap - size.width) / 2).rounded()
+        let icon = image.withSymbolConfiguration(.init(paletteColors: [ink])) ?? image
+        icon.draw(in: CGRect(x: x, y: ((bounds.height - image.size.height) / 2).rounded(),
+                             width: image.size.width, height: image.size.height),
+                  from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        title.draw(at: CGPoint(x: x + image.size.width + gap, y: ((bounds.height - size.height) / 2).rounded()),
+                   withAttributes: attributes)
+        if isHighlighted {
+            NSColor.black.withAlphaComponent(0.12).setFill()
+            NSBezierPath(roundedRect: bounds, xRadius: 10, yRadius: 10).fill()
+        }
+    }
+
     private func refreshBackground() {
         let color = hovered && isEnabled
             ? restingColor.blended(withFraction: 0.13, of: .white) ?? restingColor
@@ -331,6 +353,13 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         else if mode == .region, selection.height >= height + 2 * margin { y = selection.maxY - height - margin }
         else { y = max(margin, bounds.maxY - height - margin) }
         toolbar.frame = CGRect(x: x, y: y, width: width, height: height)
+        if let field = textField, toolbar.frame.intersects(field.frame) {
+            if field.frame.minY >= height + 2 * margin {
+                toolbar.frame.origin.y = field.frame.minY - height - margin
+            } else if field.frame.maxY + height + 2 * margin <= bounds.maxY {
+                toolbar.frame.origin.y = field.frame.maxY + margin
+            }
+        }
         mainRow.frame = CGRect(x: padding, y: padding + footerSize.height + rowSpacing,
                                width: mainSize.width, height: mainSize.height)
         footer.frame = CGRect(x: width - padding - footerSize.width, y: padding,
@@ -469,6 +498,15 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let key = event.charactersIgnoringModifiers?.lowercased()
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if modifiers == .command, let editor = textField?.currentEditor() as? NSTextView {
+            switch key {
+            case "v": editor.pasteAsPlainText(nil); return true
+            case "c": editor.copy(nil); return true
+            case "x": editor.cut(nil); return true
+            case "a": editor.selectAll(nil); return true
+            default: break
+            }
+        }
         if key == "s", modifiers == .command, selection != nil { save(); return true }
         if key == "z", textField == nil {
             if modifiers == .command, !edits.isEmpty { undo(); return true }
@@ -629,10 +667,13 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         mainRow.spacing = 12
         footer.spacing = 12
         optionsRow.spacing = 10
+        outputRow.spacing = 10
 
         for tool in Tool.allCases {
             let group = tool.rawValue <= Tool.arrow.rawValue ? shapes : otherTools
-            let button = makeButton(tool.title, symbol: tool.symbol, action: #selector(selectTool(_:)), in: group)
+            let button = makeButton(tool.title, symbol: tool.symbol, width: tool == .text ? 80 : Self.buttonSize,
+                                    symbolSize: tool == .text ? 15 : 20, showTitle: tool == .text,
+                                    action: #selector(selectTool(_:)), in: group)
             button.setButtonType(.pushOnPushOff)
             button.tag = tool.rawValue
             toolButtons.append(button)
@@ -647,13 +688,16 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         }
         _ = makeButton("取消", symbol: "xmark", action: #selector(cancel), in: history)
         mainRow.addArrangedSubview(history)
-        let saveButton = makeButton("保存到本地…", symbol: "square.and.arrow.down", width: 130, symbolSize: 16,
+        let saveButton = makeButton("保存到本地…", symbol: "arrow.down.to.line", width: 128, symbolSize: 15,
                                     showTitle: true, action: #selector(save), in: outputRow)
-        saveButton.restingColor = NSColor(srgbRed: 0.22, green: 0.28, blue: 0.35, alpha: 1)
+        saveButton.restingColor = NSColor.white.withAlphaComponent(0.08)
+        saveButton.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        saveButton.layer?.borderWidth = 1
         saveButton.toolTip = "保存到本地（⌘S）"
-        let copy = makeButton("复制到剪贴板", symbol: "doc.on.doc", width: 136, symbolSize: 16,
+        let copy = makeButton("复制到剪贴板", symbol: "doc.on.doc", width: 136, symbolSize: 15,
                               showTitle: true, action: #selector(copyImage), in: outputRow)
-        copy.restingColor = NSColor(srgbRed: 0.16, green: 0.35, blue: 0.68, alpha: 1)
+        copy.restingColor = NSColor(srgbRed: 0.50, green: 0.78, blue: 1, alpha: 1)
+        copy.contentTintColor = NSColor(srgbRed: 0.04, green: 0.14, blue: 0.24, alpha: 1)
         copy.toolTip = "复制到剪贴板（Return）"
         undoButton?.toolTip = "撤销（⌘Z）"
         redoButton?.toolTip = "重做（⇧⌘Z）"
@@ -701,7 +745,8 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         button.setAccessibilityLabel(title)
         button.toolTip = title
         button.wantsLayer = true
-        button.layer?.cornerRadius = 8
+        button.layer?.cornerRadius = showTitle ? 10 : 8
+        button.layer?.cornerCurve = .continuous
         row.addArrangedSubview(button)
         button.widthAnchor.constraint(equalToConstant: width ?? Self.buttonSize).isActive = true
         button.heightAnchor.constraint(equalToConstant: height ?? Self.buttonSize).isActive = true
@@ -739,17 +784,33 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
 
     @objc private func selectTool(_ button: NSButton) {
         finishText()
+        let target = selectedRectangle.flatMap { index -> CGRect? in
+            if case .rectangle(let rect) = annotations[index].mark { return rect }
+            return nil
+        }
         selectedRectangle = nil
         if let selected = Tool(rawValue: button.tag) { tool = selected }
         window?.makeFirstResponder(self)
         updateToolbar()
+        if tool == .text, let selection {
+            let area = target ?? selection
+            let anchor = CGPoint(x: area.midX - min(110, area.width / 2 - 8),
+                                 y: area.midY - annotationSize.textFont.pointSize / 2)
+            startText(at: anchor, within: selection, editing: nil)
+        }
         needsDisplay = true
     }
 
     @objc private func chooseColor(_ button: NSButton) {
-        finishText()
         colorIndex = button.tag
-        window?.makeFirstResponder(self)
+        if let field = textField, editingTextIndex == nil {
+            field.textColor = annotationColor
+            (field.currentEditor() as? NSTextView)?.textColor = annotationColor
+            window?.makeFirstResponder(field)
+        } else {
+            finishText()
+            window?.makeFirstResponder(self)
+        }
         updateToolbar()
     }
 
@@ -760,9 +821,17 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     }
 
     @objc private func chooseSize(_ button: NSButton) {
-        finishText()
         if let size = Annotation.Size(rawValue: button.tag) { annotationSize = size }
-        window?.makeFirstResponder(self)
+        if let field = textField, editingTextIndex == nil, let selection {
+            field.font = annotationSize.textFont
+            field.frame.size.height = annotationSize.textFont.pointSize + 10
+            field.frame.origin.y = max(selection.minY, min(field.frame.minY, selection.maxY - field.frame.height))
+            textOrigin = CGPoint(x: field.frame.minX + 2, y: field.frame.minY + 2)
+            window?.makeFirstResponder(field)
+        } else {
+            finishText()
+            window?.makeFirstResponder(self)
+        }
         updateToolbar()
     }
 
@@ -823,12 +892,17 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
             value = text
         }
         let font = (previous?.size ?? annotationSize).textFont
-        let height = font.pointSize + 8
+        let height = font.pointSize + 10
         let x = max(rect.minX, min(anchor.x, rect.maxX - min(72, rect.width)))
         let y = max(rect.minY, min(anchor.y, rect.maxY - height))
         let width = min(220, rect.maxX - x)
         let field = NSTextField(frame: CGRect(x: x, y: y, width: width, height: height))
+        field.appearance = NSAppearance(named: .darkAqua)
         field.placeholderString = "输入文字"
+        field.setAccessibilityLabel("输入标注文字")
+        field.isEditable = true
+        field.isSelectable = true
+        field.focusRingType = .exterior
         field.font = font
         field.textColor = previous?.color ?? annotationColor
         field.stringValue = value
@@ -839,8 +913,9 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         textField = field
         textOrigin = CGPoint(x: x + 2, y: y + 2)
         editingTextIndex = index
-        addSubview(field, positioned: .below, relativeTo: toolbar)
-        window?.makeFirstResponder(field)
+        addSubview(field, positioned: .above, relativeTo: toolbar)
+        field.selectText(nil)
+        needsLayout = true
         needsDisplay = true
     }
 
@@ -854,6 +929,7 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         editingTextIndex = nil
         window?.makeFirstResponder(self)
         field.removeFromSuperview()
+        needsLayout = true
         needsDisplay = true
         guard commit, !value.isEmpty else { return }
         if let index, case let .text(oldValue, anchor) = annotations[index].mark {

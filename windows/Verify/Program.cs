@@ -137,7 +137,13 @@ internal static class Verify
         Drag(146, 118, 174, 133);
         Key(Keys.Control | Keys.Z);
         Key(Keys.Control | Keys.Y);
-        FindButton(editor, "A").PerformClick();
+        FindButton(editor, "文字").PerformClick();
+        var immediate = editor.Controls.OfType<TextBox>().Single();
+        Check(immediate.Focused, "Windows text tool gives the input keyboard focus immediately");
+        immediate.SelectedText = "直接输入";
+        Key(Keys.Enter);
+        Check(!editor.Controls.OfType<TextBox>().Any(), "Enter accepts the first text annotation");
+        Key(Keys.Control | Keys.Z);
         Mouse("OnMouseDown", 196, 55);
         editor.Controls.OfType<TextBox>().Single().Text = "截图";
         Key(Keys.Enter);
