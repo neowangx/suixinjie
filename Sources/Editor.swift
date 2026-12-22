@@ -166,6 +166,17 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         var usesColor: Bool { self != .mosaic && self != .emoji }
     }
 
+    private enum Edit {
+        case annotation(index: Int, before: Annotation?, after: Annotation)
+        case crop(before: CGRect, after: CGRect)
+    }
+
+    private struct BoxDrag {
+        let original: CGRect
+        let grip: CGPoint
+        let annotationIndex: Int?
+    }
+
     private static let palette: [(String, NSColor)] = [
         ("红色", NSColor(srgbRed: 1, green: 0.24, blue: 0.25, alpha: 1)),
         ("橙色", NSColor(srgbRed: 1, green: 0.53, blue: 0.10, alpha: 1)),
@@ -210,9 +221,15 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     private var constrainShape = false
     private var pixelation: CGImage?
     private var annotations: [Annotation] = []
-    private var undoneAnnotations: [Annotation] = []
+    private var edits: [Edit] = []
+    private var undone: [Edit] = []
+    private var selectedRectangle: Int?
+    private var boxDrag: BoxDrag?
+    private var adjustedBox: CGRect?
     private var textField: NSTextField?
     private var textOrigin: CGPoint?
+    private var editingTextIndex: Int?
+    private var cursorTracking: NSTrackingArea?
     var onOutput: ((CGImage, Bool) -> Void)?
     var onCancel: (() -> Void)?
     var onError: ((Error) -> Void)?
@@ -238,7 +255,7 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     override func draw(_ dirtyRect: NSRect) {
         preview.draw(in: bounds, from: .zero, operation: .copy, fraction: 1, respectFlipped: true, hints: nil)
 
-        let visible = selection ?? selectionDraft
+        let visible = (boxDrag?.annotationIndex == nil ? adjustedBox : nil) ?? selection ?? selectionDraft
         if mode == .region {
             let shade = NSBezierPath(rect: bounds)
             if let visible { shade.appendRect(visible) }
@@ -250,8 +267,19 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         guard let visible else { return }
         NSGraphicsContext.saveGraphicsState()
         NSBezierPath(rect: visible).addClip()
-        for annotation in annotations { annotation.draw(pixelation: pixelation, displaySize: bounds.size) }
+        for (index, annotation) in annotations.enumerated() where index != editingTextIndex {
+            let preview: Annotation
+            if boxDrag?.annotationIndex == index, let adjustedBox {
+                preview = Annotation(mark: .rectangle(adjustedBox), color: annotation.color, size: annotation.size)
+            } else {
+                preview = annotation
+            }
+            preview.draw(pixelation: pixelation, displaySize: bounds.size)
+        }
         dragAnnotation()?.draw(pixelation: pixelation, displaySize: bounds.size)
+        if let index = selectedRectangle, case .rectangle(let rect) = annotations[index].mark {
+            drawHandles(adjustedBoxForAnnotation ?? rect, tint: annotations[index].color)
+        }
         NSGraphicsContext.restoreGraphicsState()
 
         if mode == .region {
@@ -259,6 +287,23 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
             let border = NSBezierPath(rect: visible)
             border.lineWidth = 1.5
             border.stroke()
+            if selection != nil { drawHandles(visible, tint: .controlAccentColor) }
+        }
+    }
+
+    private var adjustedBoxForAnnotation: CGRect? {
+        boxDrag?.annotationIndex == nil ? nil : adjustedBox
+    }
+
+    private func drawHandles(_ rect: CGRect, tint: NSColor) {
+        for x in [rect.minX, rect.midX, rect.maxX] {
+            for y in [rect.minY, rect.midY, rect.maxY] where x != rect.midX || y != rect.midY {
+                let handle = NSBezierPath(rect: CGRect(x: x - 3, y: y - 3, width: 6, height: 6))
+                NSColor.white.setFill()
+                handle.fill()
+                tint.setStroke()
+                handle.stroke()
+            }
         }
     }
 
@@ -280,7 +325,11 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         let x = max(margin, min(selection.maxX - width, bounds.maxX - width - margin))
         let below = selection.maxY + margin
         let above = selection.minY - height - margin
-        let y = below + height <= bounds.maxY ? below : max(margin, above >= margin ? above : bounds.maxY - height - margin)
+        let y: CGFloat
+        if below + height <= bounds.maxY { y = below }
+        else if above >= margin { y = above }
+        else if mode == .region, selection.height >= height + 2 * margin { y = selection.maxY - height - margin }
+        else { y = max(margin, bounds.maxY - height - margin) }
         toolbar.frame = CGRect(x: x, y: y, width: width, height: height)
         mainRow.frame = CGRect(x: padding, y: padding + footerSize.height + rowSpacing,
                                width: mainSize.width, height: mainSize.height)
@@ -310,14 +359,52 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         if !toolbar.isHidden { addCursorRect(toolbar.frame, cursor: .arrow) }
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let cursorTracking { removeTrackingArea(cursorTracking) }
+        let tracking = NSTrackingArea(rect: .zero, options: [.cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+                                     owner: self, userInfo: nil)
+        addTrackingArea(tracking)
+        cursorTracking = tracking
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        let point = convert(event.locationInWindow, from: nil)
+        if !toolbar.isHidden, toolbar.frame.contains(point) {
+            NSCursor.arrow.set()
+        } else if let selection, let adjustment = boxAdjustment(at: point, within: selection) {
+            let grip = adjustment.grip
+            if grip == .zero { NSCursor.openHand.set() }
+            else if grip.x == 0 { NSCursor.resizeUpDown.set() }
+            else if grip.y == 0 { NSCursor.resizeLeftRight.set() }
+            else { NSCursor.crosshair.set() }
+        } else {
+            (tool == .text && selection?.contains(point) == true ? NSCursor.iBeam : NSCursor.crosshair).set()
+        }
+    }
+
     override func mouseDown(with event: NSEvent) {
         finishText()
         window?.makeFirstResponder(self)
         let point = convert(event.locationInWindow, from: nil)
         if let selection {
+            if let adjustment = boxAdjustment(at: point, within: selection) {
+                boxDrag = adjustment
+                adjustedBox = adjustment.original
+                dragOrigin = point
+                selectedRectangle = adjustment.annotationIndex
+                needsDisplay = true
+                return
+            }
             guard selection.contains(point) else { return }
+            selectedRectangle = nil
             if tool == .text {
-                startText(at: point, within: selection)
+                let index = annotations.indices.reversed().first { index in
+                    guard case .text(let value, let origin) = annotations[index].mark else { return false }
+                    let size = value.size(withAttributes: [.font: annotations[index].size.textFont])
+                    return CGRect(origin: origin, size: size).insetBy(dx: -3, dy: -3).contains(point)
+                }
+                startText(at: point, within: selection, editing: index)
                 return
             }
             if tool == .emoji {
@@ -341,6 +428,22 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     override func mouseUp(with event: NSEvent) {
         guard dragOrigin != nil else { return }
         updateDrag(event)
+        if let drag = boxDrag, let adjusted = adjustedBox {
+            boxDrag = nil
+            adjustedBox = nil
+            dragOrigin = nil
+            if adjusted != drag.original {
+                if let index = drag.annotationIndex {
+                    let original = annotations[index]
+                    let annotation = Annotation(mark: .rectangle(adjusted), color: original.color, size: original.size)
+                    record(.annotation(index: index, before: original, after: annotation))
+                } else {
+                    record(.crop(before: drag.original, after: adjusted))
+                }
+            }
+            needsDisplay = true
+            return
+        }
         let annotation = dragAnnotation()
         dragOrigin = nil
         dragEnd = nil
@@ -349,7 +452,10 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
             selection = candidate
         }
         selectionDraft = nil
-        if let annotation { append(annotation) } else { updateToolbar() }
+        if let annotation {
+            if case .rectangle = annotation.mark { selectedRectangle = annotations.count }
+            append(annotation)
+        } else { updateToolbar() }
     }
 
     override func keyDown(with event: NSEvent) {
@@ -365,8 +471,8 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if key == "s", modifiers == .command, selection != nil { save(); return true }
         if key == "z", textField == nil {
-            if modifiers == .command, !annotations.isEmpty { undo(); return true }
-            if modifiers == [.command, .shift], !undoneAnnotations.isEmpty { redo(); return true }
+            if modifiers == .command, !edits.isEmpty { undo(); return true }
+            if modifiers == [.command, .shift], !undone.isEmpty { redo(); return true }
         }
         return super.performKeyEquivalent(with: event)
     }
@@ -385,7 +491,27 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
 
     private func updateDrag(_ event: NSEvent) {
         guard let origin = dragOrigin else { return }
-        let end = clamped(convert(event.locationInWindow, from: nil), to: selection ?? bounds)
+        let point = convert(event.locationInWindow, from: nil)
+        if let drag = boxDrag, let selection {
+            let limit = drag.annotationIndex == nil ? bounds : selection.union(drag.original)
+            let original = drag.original
+            let dx = point.x - origin.x, dy = point.y - origin.y
+            if drag.grip == .zero {
+                let x = max(limit.minX, min(original.minX + dx, limit.maxX - original.width))
+                let y = max(limit.minY, min(original.minY + dy, limit.maxY - original.height))
+                adjustedBox = CGRect(origin: CGPoint(x: x, y: y), size: original.size)
+            } else {
+                let width = min(8, original.width), height = min(8, original.height)
+                let left = drag.grip.x < 0 ? max(limit.minX, min(original.minX + dx, original.maxX - width)) : original.minX
+                let right = drag.grip.x > 0 ? min(limit.maxX, max(original.maxX + dx, original.minX + width)) : original.maxX
+                let top = drag.grip.y < 0 ? max(limit.minY, min(original.minY + dy, original.maxY - height)) : original.minY
+                let bottom = drag.grip.y > 0 ? min(limit.maxY, max(original.maxY + dy, original.minY + height)) : original.maxY
+                adjustedBox = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+            }
+            needsDisplay = true
+            return
+        }
+        let end = clamped(point, to: selection ?? bounds)
         dragEnd = end
         constrainShape = event.modifierFlags.contains(.shift)
         if selection == nil {
@@ -396,8 +522,36 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
         needsDisplay = true
     }
 
+    private func boxAdjustment(at point: CGPoint, within selection: CGRect) -> BoxDrag? {
+        if mode == .region, let edge = grip(at: point, of: selection, tolerance: 6) {
+            return BoxDrag(original: selection, grip: edge, annotationIndex: nil)
+        }
+        guard tool == .rectangle, selection.contains(point) else { return nil }
+        if let index = selectedRectangle, case .rectangle(let rect) = annotations[index].mark {
+            if let edge = grip(at: point, of: rect, tolerance: 6) {
+                return BoxDrag(original: rect, grip: edge, annotationIndex: index)
+            }
+            if rect.contains(point) { return BoxDrag(original: rect, grip: .zero, annotationIndex: index) }
+        }
+        for index in annotations.indices.reversed() {
+            guard case .rectangle(let rect) = annotations[index].mark,
+                  let edge = grip(at: point, of: rect, tolerance: 6) else { continue }
+            return BoxDrag(original: rect, grip: edge, annotationIndex: index)
+        }
+        return nil
+    }
+
+    private func grip(at point: CGPoint, of rect: CGRect, tolerance: CGFloat) -> CGPoint? {
+        guard rect.insetBy(dx: -tolerance, dy: -tolerance).contains(point) else { return nil }
+        let dx = min(abs(point.x - rect.minX), abs(point.x - rect.maxX))
+        let dy = min(abs(point.y - rect.minY), abs(point.y - rect.maxY))
+        let x: CGFloat = dx <= tolerance ? (point.x < rect.midX ? -1 : 1) : 0
+        let y: CGFloat = dy <= tolerance ? (point.y < rect.midY ? -1 : 1) : 0
+        return x == 0 && y == 0 ? nil : CGPoint(x: x, y: y)
+    }
+
     private func dragAnnotation() -> Annotation? {
-        guard selection != nil, let origin = dragOrigin, let end = dragEnd else { return nil }
+        guard boxDrag == nil, selection != nil, let origin = dragOrigin, let end = dragEnd else { return nil }
         switch tool {
         case .rectangle, .ellipse:
             let rect = rect(from: origin, to: end, square: constrainShape)
@@ -427,10 +581,29 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func append(_ annotation: Annotation) {
-        annotations.append(annotation)
-        undoneAnnotations.removeAll()
+        record(.annotation(index: annotations.count, before: nil, after: annotation))
+    }
+
+    private func record(_ edit: Edit) {
+        apply(edit, reversing: false)
+        edits.append(edit)
+        undone.removeAll()
         updateToolbar()
         needsDisplay = true
+    }
+
+    private func apply(_ edit: Edit, reversing: Bool) {
+        switch edit {
+        case let .annotation(index, before, after):
+            if let annotation = reversing ? before : after {
+                if index == annotations.count { annotations.append(annotation) }
+                else { annotations[index] = annotation }
+            } else {
+                annotations.remove(at: index)
+            }
+        case let .crop(before, after):
+            selection = reversing ? before : after
+        }
     }
 
     private func clamped(_ point: CGPoint, to rect: CGRect) -> CGPoint {
@@ -537,8 +710,8 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
 
     private func updateToolbar() {
         toolbar.isHidden = selection == nil
-        undoButton?.isEnabled = !annotations.isEmpty
-        redoButton?.isEnabled = !undoneAnnotations.isEmpty
+        undoButton?.isEnabled = !edits.isEmpty
+        redoButton?.isEnabled = !undone.isEmpty
         colorOptions.isHidden = !tool.usesColor
         emojiOptions.isHidden = tool != .emoji
         for button in toolButtons { highlight(button, selected: button.tag == tool.rawValue) }
@@ -566,9 +739,11 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
 
     @objc private func selectTool(_ button: NSButton) {
         finishText()
+        selectedRectangle = nil
         if let selected = Tool(rawValue: button.tag) { tool = selected }
         window?.makeFirstResponder(self)
         updateToolbar()
+        needsDisplay = true
     }
 
     @objc private func chooseColor(_ button: NSButton) {
@@ -592,16 +767,26 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     }
 
     @objc private func undo() {
+        guard dragOrigin == nil else { return }
         finishText()
-        if let annotation = annotations.popLast() { undoneAnnotations.append(annotation) }
+        selectedRectangle = nil
+        if let edit = edits.popLast() {
+            apply(edit, reversing: true)
+            undone.append(edit)
+        }
         window?.makeFirstResponder(self)
         updateToolbar()
         needsDisplay = true
     }
 
     @objc private func redo() {
+        guard dragOrigin == nil else { return }
         finishText()
-        if let annotation = undoneAnnotations.popLast() { annotations.append(annotation) }
+        selectedRectangle = nil
+        if let edit = undone.popLast() {
+            apply(edit, reversing: false)
+            edits.append(edit)
+        }
         window?.makeFirstResponder(self)
         updateToolbar()
         needsDisplay = true
@@ -609,9 +794,17 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
 
     @objc private func reselect() {
         finishText(commit: false)
+        dragOrigin = nil
+        dragEnd = nil
+        selectionDraft = nil
+        boxDrag = nil
+        adjustedBox = nil
+        strokePoints.removeAll(keepingCapacity: true)
         selection = nil
+        selectedRectangle = nil
         annotations.removeAll()
-        undoneAnnotations.removeAll()
+        edits.removeAll()
+        undone.removeAll()
         window?.makeFirstResponder(self)
         updateToolbar()
         needsDisplay = true
@@ -621,38 +814,60 @@ final class EditorCanvas: NSView, NSTextFieldDelegate {
     @objc private func save() { output(save: true) }
     @objc private func copyImage() { output(save: false) }
 
-    private func startText(at point: CGPoint, within rect: CGRect) {
-        let height = annotationSize.textFont.pointSize + 8
-        let x = min(point.x, rect.maxX - min(72, rect.width))
-        let y = max(rect.minY, min(point.y, rect.maxY - height))
+    private func startText(at point: CGPoint, within rect: CGRect, editing index: Int?) {
+        let previous = index.map { annotations[$0] }
+        var anchor = point
+        var value = ""
+        if let previous, case let .text(text, origin) = previous.mark {
+            anchor = CGPoint(x: origin.x - 2, y: origin.y - 2)
+            value = text
+        }
+        let font = (previous?.size ?? annotationSize).textFont
+        let height = font.pointSize + 8
+        let x = max(rect.minX, min(anchor.x, rect.maxX - min(72, rect.width)))
+        let y = max(rect.minY, min(anchor.y, rect.maxY - height))
         let width = min(220, rect.maxX - x)
         let field = NSTextField(frame: CGRect(x: x, y: y, width: width, height: height))
         field.placeholderString = "输入文字"
-        field.font = annotationSize.textFont
-        field.textColor = annotationColor
+        field.font = font
+        field.textColor = previous?.color ?? annotationColor
+        field.stringValue = value
         field.backgroundColor = NSColor.black.withAlphaComponent(0.65)
         field.drawsBackground = true
         field.usesSingleLineMode = true
         field.delegate = self
         textField = field
         textOrigin = CGPoint(x: x + 2, y: y + 2)
+        editingTextIndex = index
         addSubview(field, positioned: .below, relativeTo: toolbar)
         window?.makeFirstResponder(field)
+        needsDisplay = true
     }
 
     private func finishText(commit: Bool = true) {
         guard let field = textField, let origin = textOrigin else { return }
-        let value = ((window?.firstResponder as? NSTextView)?.string ?? field.stringValue)
+        let value = ((field.currentEditor() as? NSTextView)?.string ?? field.stringValue)
             .trimmingCharacters(in: .whitespacesAndNewlines)
+        let index = editingTextIndex
         textField = nil
         textOrigin = nil
+        editingTextIndex = nil
         window?.makeFirstResponder(self)
         field.removeFromSuperview()
-        if commit, !value.isEmpty { append(makeAnnotation(.text(value, origin))) }
+        needsDisplay = true
+        guard commit, !value.isEmpty else { return }
+        if let index, case let .text(oldValue, anchor) = annotations[index].mark {
+            guard oldValue != value else { return }
+            let original = annotations[index]
+            let updated = Annotation(mark: .text(value, anchor), color: original.color, size: original.size)
+            record(.annotation(index: index, before: original, after: updated))
+        } else {
+            append(makeAnnotation(.text(value, origin)))
+        }
     }
 
     private func output(save: Bool) {
-        guard let selection else { return }
+        guard dragOrigin == nil, let selection else { return }
         finishText()
         do {
             let image = try CaptureOutput.render(snapshot: snapshot, displaySize: bounds.size, selection: selection,

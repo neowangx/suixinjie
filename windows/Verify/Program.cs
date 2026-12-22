@@ -2,6 +2,8 @@ using System;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
+using System.Linq;
+using System.Reflection;
 using System.Windows.Forms;
 using Suixinjie;
 using Shortcut = Suixinjie.Shortcut;
@@ -21,6 +23,7 @@ internal static class Verify
         UpdateChecks.Run();
         UpdateInstallCheck.Run();
         VerifyToolbar();
+        VerifyEditingAdjustments();
 
         using var snapshot = new Bitmap(360, 216, PixelFormat.Format32bppRgb);
         using (var graphics = Graphics.FromImage(snapshot))
@@ -102,6 +105,62 @@ internal static class Verify
             if (match != null) return match;
         }
         return null;
+    }
+
+    private static void VerifyEditingAdjustments()
+    {
+        using var image = new Bitmap(560, 380);
+        using (var graphics = Graphics.FromImage(image)) graphics.Clear(Color.White);
+        using var editor = new Editor(image, new Rectangle(10, 10, 560, 380), CaptureMode.Region);
+        editor.Show();
+
+        void Mouse(string name, int x, int y)
+        {
+            typeof(Editor).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)
+                .Invoke(editor, new object[] { new MouseEventArgs(MouseButtons.Left, 1, x, y, 0) });
+        }
+        void Drag(int x1, int y1, int x2, int y2)
+        {
+            Mouse("OnMouseDown", x1, y1);
+            Mouse("OnMouseMove", x2, y2);
+            Mouse("OnMouseUp", x2, y2);
+        }
+        void Key(Keys key)
+        {
+            typeof(Editor).GetMethod("ProcessCmdKey", BindingFlags.Instance | BindingFlags.NonPublic)
+                .Invoke(editor, new object[] { default(Message), key });
+        }
+
+        Drag(24, 22, 340, 227);
+        Drag(64, 52, 116, 98);
+        Drag(88, 73, 118, 93);
+        Drag(146, 118, 174, 133);
+        Key(Keys.Control | Keys.Z);
+        Key(Keys.Control | Keys.Y);
+        FindButton(editor, "A").PerformClick();
+        Mouse("OnMouseDown", 196, 55);
+        editor.Controls.OfType<TextBox>().Single().Text = "截图";
+        Key(Keys.Enter);
+        Mouse("OnMouseDown", 196, 55);
+        var reopened = editor.Controls.OfType<TextBox>().Single();
+        Check(reopened.Text == "截图", "Windows reopens the existing text annotation");
+        reopened.Text = "截图 ABCDE";
+        Key(Keys.Enter);
+
+        Drag(340, 227, 378, 258);
+        Drag(24, 118, 38, 118);
+        Key(Keys.Control | Keys.Z);
+        Key(Keys.Control | Keys.Y);
+        FindButton(editor, "复制到剪贴板").PerformClick();
+        using var copied = Clipboard.GetImage();
+        Check(copied != null && copied.Size == new Size(340, 236), "Windows exports the adjusted selection");
+        using var result = new Bitmap(copied);
+        var crop = new Rectangle(38, 22, 340, 236);
+        Check(result.GetPixel(174 - crop.X, 104 - crop.Y).G < 100 &&
+              result.GetPixel(64 - crop.X, 68 - crop.Y).G > 230, "Windows exports the moved, resized rectangle");
+        Check(Contains(result, crop, 236, 56, 50, 25, color => color.R > 185 && color.G < 100),
+              "Windows exports the revised text");
+        Console.WriteLine("PASS: Windows editor rectangle adjustment, text re-editing, crop adjustment and history");
     }
 
     private static bool Contains(Bitmap image, Rectangle selection, int x, int y, int width, int height, Func<Color, bool> match)

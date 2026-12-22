@@ -26,6 +26,15 @@ namespace Suixinjie
         private readonly string text;
         private readonly Rectangle bounds;
 
+        public Rectangle Bounds => bounds;
+        public Point Anchor => points[0];
+        public Color Ink => color;
+        public int SizeIndex => size;
+        public string Text => text;
+
+        public Mark WithBounds(Rectangle area) => new Mark(Tool, points, color, size, text, area);
+        public Mark WithText(string value) => new Mark(Tool, points, color, size, value, bounds);
+
         public Mark(Tool tool, Point[] points, Color color, int size, string text = null, Rectangle bounds = default)
         {
             Tool = tool;

@@ -15,6 +15,7 @@ enum Verify {
         do {
             let snapshot = try fixture()
             try verifyEditor(snapshot)
+            try verifyEditingAdjustments(snapshot)
             try verifyAnnotationTools(snapshot)
             try verifyToolbarAlignment(snapshot)
             try verifyCompactToolbar(snapshot)
@@ -266,6 +267,62 @@ enum Verify {
         let saved = try unwrap(NSBitmapImageRep(data: contents), "decode saved PNG")
         try require(saved.pixelsWide == image.width && saved.pixelsHigh == image.height, "saved PNG dimensions")
         try require(isRed(saved, x: 80, y: 24), "saved PNG contains annotations")
+    }
+
+    private static func verifyEditingAdjustments(_ snapshot: CGImage) throws {
+        let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let canvas = EditorCanvas(snapshot: snapshot, size: size, mode: .region)
+        window.contentView = canvas
+        var output: CGImage?
+        canvas.onOutput = { image, _ in output = image }
+        func render() throws -> NSBitmapImageRep {
+            try button("复制到剪贴板", in: canvas).performClick(nil)
+            return NSBitmapImageRep(cgImage: try unwrap(output, "adjusted screenshot"))
+        }
+
+        try drag(canvas, from: CGPoint(x: 24, y: 22), to: CGPoint(x: 340, y: 227))
+        try drag(canvas, from: CGPoint(x: 64, y: 52), to: CGPoint(x: 116, y: 98))
+        try drag(canvas, from: CGPoint(x: 88, y: 73), to: CGPoint(x: 118, y: 93))
+        try drag(canvas, from: CGPoint(x: 146, y: 118), to: CGPoint(x: 174, y: 133))
+        let resizedMark = try render()
+        try require(isRed(resizedMark, x: 300, y: 164) && !isRed(resizedMark, x: 80, y: 92),
+                    "rectangle exports at the moved and resized bounds")
+        try button("撤销", in: canvas).performClick(nil)
+        let movedMark = try render()
+        try require(isRed(movedMark, x: 244, y: 164) && !isRed(movedMark, x: 300, y: 164),
+                    "undo only the rectangle resize")
+        try button("重做", in: canvas).performClick(nil)
+
+        try button("文字", in: canvas).performClick(nil)
+        let textPoint = CGPoint(x: 196, y: 55)
+        func textField() throws -> NSTextField {
+            canvas.mouseDown(with: try mouse(.leftMouseDown, at: textPoint, in: canvas))
+            return try unwrap(canvas.subviews.compactMap { $0 as? NSTextField }.first, "text editor")
+        }
+        func enter(_ value: String, into field: NSTextField) {
+            if let editor = field.currentEditor() { editor.string = value } else { field.stringValue = value }
+        }
+        enter("截图", into: try textField())
+        _ = try render()
+        let existing = try textField()
+        try require(existing.stringValue == "截图", "existing annotation is opened in the text editor")
+        enter("截图 ABCDE", into: existing)
+        let edited = try render()
+        let hasEditedText = (70..<108).contains { y in (427..<480).contains { x in isRed(edited, x: x, y: y) } }
+        try require(hasEditedText, "edited text exports")
+
+        try drag(canvas, from: CGPoint(x: 340, y: 227), to: CGPoint(x: 378, y: 258))
+        try drag(canvas, from: CGPoint(x: 24, y: 118), to: CGPoint(x: 38, y: 118))
+        let crop = try render()
+        try require(crop.pixelsWide == 680 && crop.pixelsHigh == 472, "corner and side update exported crop at 2×")
+        try require(isRed(crop, x: 272, y: 164), "annotation stays anchored on the display during crop changes")
+        try require(!isRed(crop, x: 268, y: 216), "rectangle handles are absent from export")
+        try button("撤销", in: canvas).performClick(nil)
+        let restored = try render()
+        try require(restored.pixelsWide == 708 && restored.pixelsHigh == 472, "undo restores the previous crop")
+        print("PASS: move and resize rectangle, re-edit text, adjust crop edges and corners, and undo")
     }
 
     private static func verifyShortcuts() throws {

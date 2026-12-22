@@ -8,6 +8,20 @@ namespace Suixinjie
 {
     internal sealed class Editor : Form
     {
+        private sealed class BoxDrag
+        {
+            public Rectangle Original { get; }
+            public Point Grip { get; }
+            public int? MarkIndex { get; }
+
+            public BoxDrag(Rectangle original, Point grip, int? markIndex = null)
+            {
+                Original = original;
+                Grip = grip;
+                MarkIndex = markIndex;
+            }
+        }
+
         private static readonly string[] ToolNames = { "矩形", "椭圆", "箭头", "画笔", "马赛克", "文字", "表情" };
         private static readonly string[] ToolIcons = { "□", "◯", "↗", "✎", "▦", "A", "☺" };
         private static readonly Color[] Colors =
@@ -27,7 +41,8 @@ namespace Suixinjie
         private readonly Bitmap snapshot;
         private readonly CaptureMode mode;
         private readonly List<Mark> marks = new List<Mark>();
-        private readonly Stack<Mark> undone = new Stack<Mark>();
+        private readonly Stack<(Action Apply, Action Reverse)> edits = new Stack<(Action, Action)>();
+        private readonly Stack<(Action Apply, Action Reverse)> undone = new Stack<(Action, Action)>();
         private readonly List<Point> stroke = new List<Point>();
         private readonly FlowLayoutPanel toolbar, toolsRow, drawingRow, footerRow, optionsRow, colorRow, stampRow, sizeRow;
         private readonly ToolTip tips = new ToolTip { InitialDelay = 300 };
@@ -45,8 +60,12 @@ namespace Suixinjie
         private Tool tool;
         private int colorIndex, stampIndex, sizeIndex = 1;
         private Bitmap mosaic;
+        private int? selectedRectangle;
+        private BoxDrag boxDrag;
+        private Rectangle adjustedBox;
         private TextBox textBox;
         private Font editingFont;
+        private int? editingTextIndex;
 
         public Editor(Bitmap snapshot, Rectangle display, CaptureMode mode)
         {
@@ -92,6 +111,7 @@ namespace Suixinjie
                 toolButtons[i] = AddButton(group, ToolIcons[i], ToolNames[i], () =>
                 {
                     FinishText();
+                    selectedRectangle = null;
                     tool = selected;
                     UpdateToolbar();
                     Cursor = tool == Tool.Text ? Cursors.IBeam : Cursors.Cross;
@@ -185,7 +205,7 @@ namespace Suixinjie
                 colorButtons[i].BackColor = colorIndex == i ? Active : i == Colors.Length - 1 ? Secondary : Surface;
             for (int i = 0; i < stampButtons.Length; i++) stampButtons[i].BackColor = stampIndex == i ? Active : Surface;
             for (int i = 0; i < sizeButtons.Length; i++) sizeButtons[i].BackColor = sizeIndex == i ? Active : Surface;
-            undoButton.Enabled = marks.Count > 0;
+            undoButton.Enabled = edits.Count > 0;
             redoButton.Enabled = undone.Count > 0;
             toolbar.Visible = visible;
             if (visible)
@@ -202,7 +222,11 @@ namespace Suixinjie
                 int width = toolbar.Width, height = toolbar.Height;
                 int x = Math.Max(0, Math.Min(selection.Right - width, ClientSize.Width - width - margin));
                 int below = selection.Bottom + margin, above = selection.Top - height - margin;
-                int y = below + height <= ClientSize.Height ? below : above >= 0 ? above : Math.Max(0, ClientSize.Height - height - margin);
+                int y;
+                if (below + height <= ClientSize.Height) y = below;
+                else if (above >= margin) y = above;
+                else if (mode == CaptureMode.Region && selection.Height >= height + 2 * margin) y = selection.Bottom - height - margin;
+                else y = Math.Max(0, ClientSize.Height - height - margin);
                 toolbar.Location = new Point(x, y);
                 toolbar.BringToFront();
             }
@@ -220,7 +244,7 @@ namespace Suixinjie
         {
             var graphics = args.Graphics;
             graphics.DrawImageUnscaled(snapshot, Point.Empty);
-            Rectangle region = selection;
+            Rectangle region = boxDrag != null && boxDrag.MarkIndex == null ? adjustedBox : selection;
             if (region.IsEmpty && origin.HasValue) region = DragRectangle(origin.Value, end, false);
             if (mode == CaptureMode.Region)
             {
@@ -233,14 +257,38 @@ namespace Suixinjie
             var restore = graphics.Save();
             graphics.SetClip(region, CombineMode.Intersect);
             graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            foreach (var mark in marks) mark.Draw(graphics, mosaic, snapshot.Size);
+            for (int i = 0; i < marks.Count; i++)
+            {
+                if (i == editingTextIndex) continue;
+                var mark = boxDrag?.MarkIndex == i ? marks[i].WithBounds(adjustedBox) : marks[i];
+                mark.Draw(graphics, mosaic, snapshot.Size);
+            }
             Draft()?.Draw(graphics, mosaic, snapshot.Size);
+            if (selectedRectangle is int selected)
+            {
+                var mark = marks[selected];
+                DrawHandles(graphics, boxDrag?.MarkIndex == selected ? adjustedBox : mark.Bounds, mark.Ink);
+            }
             graphics.Restore(restore);
             if (mode == CaptureMode.Region)
             {
                 using var border = new Pen(Accent, 2);
                 graphics.DrawRectangle(border, region);
+                if (!selection.IsEmpty) DrawHandles(graphics, region, Accent);
             }
+        }
+
+        private void DrawHandles(Graphics graphics, Rectangle rect, Color tint)
+        {
+            int radius = Pixels(3), midX = rect.Left + rect.Width / 2, midY = rect.Top + rect.Height / 2;
+            using var border = new Pen(tint);
+            foreach (int x in new[] { rect.Left, midX, rect.Right })
+                foreach (int y in new[] { rect.Top, midY, rect.Bottom })
+                {
+                    if (x == midX && y == midY) continue;
+                    graphics.FillRectangle(Brushes.White, x - radius, y - radius, radius * 2, radius * 2);
+                    graphics.DrawRectangle(border, x - radius, y - radius, radius * 2, radius * 2);
+                }
         }
 
         protected override void OnMouseDown(MouseEventArgs args)
@@ -250,8 +298,19 @@ namespace Suixinjie
             FinishText();
             if (!selection.IsEmpty)
             {
+                boxDrag = BoxAdjustment(args.Location);
+                if (boxDrag != null)
+                {
+                    selectedRectangle = boxDrag.MarkIndex;
+                    adjustedBox = boxDrag.Original;
+                    origin = args.Location;
+                    Capture = true;
+                    Invalidate();
+                    return;
+                }
                 if (!selection.Contains(args.Location)) return;
-                if (tool == Tool.Text) { StartText(args.Location); return; }
+                selectedRectangle = null;
+                if (tool == Tool.Text) { StartText(args.Location, TextAt(args.Location)); return; }
                 if (tool == Tool.Stamp) { AddMark(new Mark(tool, new[] { args.Location }, Colors[colorIndex], sizeIndex, Stamps[stampIndex])); return; }
                 if (tool == Tool.Mosaic && mosaic == null)
                 {
@@ -270,6 +329,13 @@ namespace Suixinjie
         {
             base.OnMouseMove(args);
             if (origin.HasValue) Track(args.Location);
+            var adjustment = boxDrag ?? (origin.HasValue ? null : BoxAdjustment(args.Location));
+            var grip = adjustment?.Grip;
+            if (grip == null) Cursor = !selection.IsEmpty && tool == Tool.Text ? Cursors.IBeam : Cursors.Cross;
+            else if (grip.Value.IsEmpty) Cursor = Cursors.SizeAll;
+            else if (grip.Value.X == 0) Cursor = Cursors.SizeNS;
+            else if (grip.Value.Y == 0) Cursor = Cursors.SizeWE;
+            else Cursor = grip.Value.X == grip.Value.Y ? Cursors.SizeNWSE : Cursors.SizeNESW;
         }
 
         protected override void OnMouseUp(MouseEventArgs args)
@@ -277,12 +343,31 @@ namespace Suixinjie
             base.OnMouseUp(args);
             if (args.Button != MouseButtons.Left || !origin.HasValue) return;
             Track(args.Location);
+            if (boxDrag != null)
+            {
+                var drag = boxDrag;
+                var area = adjustedBox;
+                boxDrag = null;
+                origin = null;
+                Capture = false;
+                if (area != drag.Original)
+                {
+                    if (drag.MarkIndex is int index) ReplaceMark(index, marks[index].WithBounds(area));
+                    else Record(() => selection = area, () => selection = drag.Original);
+                }
+                Invalidate();
+                return;
+            }
             if (selection.IsEmpty)
             {
                 var area = DragRectangle(origin.Value, end, false);
                 if (area.Width >= 4 && area.Height >= 4) selection = area;
             }
-            else if (Draft() is Mark annotation) AddMark(annotation);
+            else if (Draft() is Mark annotation)
+            {
+                if (annotation.Tool == Tool.Rectangle) selectedRectangle = marks.Count;
+                AddMark(annotation);
+            }
             origin = null;
             stroke.Clear();
             Capture = false;
@@ -294,6 +379,7 @@ namespace Suixinjie
             base.OnMouseCaptureChanged(args);
             if (Capture || !origin.HasValue) return;
             origin = null;
+            boxDrag = null;
             stroke.Clear();
             Invalidate();
         }
@@ -302,6 +388,30 @@ namespace Suixinjie
 
         private void Track(Point location)
         {
+            if (boxDrag != null)
+            {
+                var original = boxDrag.Original;
+                var grip = boxDrag.Grip;
+                var limit = boxDrag.MarkIndex == null ? ClientRectangle : Rectangle.Union(selection, original);
+                int dx = location.X - origin.Value.X, dy = location.Y - origin.Value.Y;
+                if (grip.IsEmpty)
+                {
+                    int x = Math.Max(limit.Left, Math.Min(original.Left + dx, limit.Right - original.Width));
+                    int y = Math.Max(limit.Top, Math.Min(original.Top + dy, limit.Bottom - original.Height));
+                    adjustedBox = new Rectangle(x, y, original.Width, original.Height);
+                }
+                else
+                {
+                    int width = Math.Min(Pixels(8), original.Width), height = Math.Min(Pixels(8), original.Height);
+                    int left = grip.X < 0 ? Math.Max(limit.Left, Math.Min(original.Left + dx, original.Right - width)) : original.Left;
+                    int right = grip.X > 0 ? Math.Min(limit.Right, Math.Max(original.Right + dx, original.Left + width)) : original.Right;
+                    int top = grip.Y < 0 ? Math.Max(limit.Top, Math.Min(original.Top + dy, original.Bottom - height)) : original.Top;
+                    int bottom = grip.Y > 0 ? Math.Min(limit.Bottom, Math.Max(original.Bottom + dy, original.Top + height)) : original.Bottom;
+                    adjustedBox = Rectangle.FromLTRB(left, top, right, bottom);
+                }
+                Invalidate();
+                return;
+            }
             var rect = selection.IsEmpty ? ClientRectangle : selection;
             end = new Point(Math.Max(rect.Left, Math.Min(rect.Right, location.X)),
                             Math.Max(rect.Top, Math.Min(rect.Bottom, location.Y)));
@@ -310,9 +420,41 @@ namespace Suixinjie
             Invalidate();
         }
 
+        private BoxDrag BoxAdjustment(Point point)
+        {
+            if (selection.IsEmpty) return null;
+            if (mode == CaptureMode.Region && GripAt(point, selection) is Point cropGrip)
+                return new BoxDrag(selection, cropGrip);
+            if (tool != Tool.Rectangle || !selection.Contains(point)) return null;
+            if (selectedRectangle is int selected)
+            {
+                var rect = marks[selected].Bounds;
+                if (GripAt(point, rect) is Point edge) return new BoxDrag(rect, edge, selected);
+                if (rect.Contains(point)) return new BoxDrag(rect, Point.Empty, selected);
+            }
+            for (int i = marks.Count - 1; i >= 0; i--)
+            {
+                var mark = marks[i];
+                if (mark.Tool == Tool.Rectangle && GripAt(point, mark.Bounds) is Point edge)
+                    return new BoxDrag(mark.Bounds, edge, i);
+            }
+            return null;
+        }
+
+        private Point? GripAt(Point point, Rectangle rect)
+        {
+            int tolerance = Pixels(6);
+            if (!Rectangle.Inflate(rect, tolerance + 1, tolerance + 1).Contains(point)) return null;
+            int dx = Math.Min(Math.Abs(point.X - rect.Left), Math.Abs(point.X - rect.Right));
+            int dy = Math.Min(Math.Abs(point.Y - rect.Top), Math.Abs(point.Y - rect.Bottom));
+            int x = dx <= tolerance ? (point.X < rect.Left + rect.Width / 2f ? -1 : 1) : 0;
+            int y = dy <= tolerance ? (point.Y < rect.Top + rect.Height / 2f ? -1 : 1) : 0;
+            return x == 0 && y == 0 ? (Point?)null : new Point(x, y);
+        }
+
         private Mark Draft()
         {
-            if (selection.IsEmpty || !origin.HasValue) return null;
+            if (boxDrag != null || selection.IsEmpty || !origin.HasValue) return null;
             var start = origin.Value;
             if (IsStroke) return new Mark(tool, stroke.ToArray(), Colors[colorIndex], sizeIndex);
             if (tool == Tool.Arrow)
@@ -355,23 +497,44 @@ namespace Suixinjie
             }
         }
 
-        private void StartText(Point location)
+        private int? TextAt(Point location)
+        {
+            using var graphics = CreateGraphics();
+            for (int i = marks.Count - 1; i >= 0; i--)
+            {
+                var mark = marks[i];
+                if (mark.Tool != Tool.Text) continue;
+                using var font = Mark.TextFont(mark.SizeIndex);
+                var size = graphics.MeasureString(mark.Text, font, PointF.Empty, StringFormat.GenericTypographic);
+                var area = new RectangleF(mark.Anchor, size);
+                area.Inflate(Pixels(3), Pixels(3));
+                if (area.Contains(location)) return i;
+            }
+            return null;
+        }
+
+        private void StartText(Point location, int? index)
         {
             if (selection.Width < 8 || selection.Height < 8) return;
-            editingFont = Mark.TextFont(sizeIndex);
+            var previous = index.HasValue ? marks[index.Value] : null;
+            editingFont = Mark.TextFont(previous?.SizeIndex ?? sizeIndex);
+            if (previous != null) location = new Point(previous.Anchor.X - 2, previous.Anchor.Y - 1);
             var box = new TextBox
             {
-                Font = editingFont, ForeColor = Colors[colorIndex], BackColor = Surface,
+                Font = editingFont, ForeColor = previous?.Ink ?? Colors[colorIndex], BackColor = Surface,
+                Text = previous?.Text ?? "",
                 BorderStyle = BorderStyle.FixedSingle, AccessibleName = "输入标注文字"
             };
-            int x = Math.Min(location.X, selection.Right - Math.Min(Pixels(70), selection.Width));
+            int x = Math.Max(selection.Left, Math.Min(location.X, selection.Right - Math.Min(Pixels(70), selection.Width)));
             int y = Math.Max(selection.Top, Math.Min(location.Y, selection.Bottom - box.PreferredHeight));
             box.Location = new Point(x, y);
             box.Width = Math.Min(Pixels(240), selection.Right - x);
             textBox = box;
+            editingTextIndex = index;
             Controls.Add(box);
             box.BringToFront();
             box.Focus();
+            Invalidate();
         }
 
         private void FinishText(bool commit = true)
@@ -379,6 +542,8 @@ namespace Suixinjie
             if (textBox == null) return;
             var box = textBox;
             textBox = null;
+            var index = editingTextIndex;
+            editingTextIndex = null;
             string text = box.Text.Trim();
             var anchor = new Point(box.Left + 2, box.Top + 1);
             Controls.Remove(box);
@@ -386,33 +551,62 @@ namespace Suixinjie
             editingFont.Dispose();
             editingFont = null;
             Focus();
-            if (commit && text.Length > 0) AddMark(new Mark(Tool.Text, new[] { anchor }, Colors[colorIndex], sizeIndex, text));
+            Invalidate();
+            if (!commit || text.Length == 0) return;
+            if (index is int existing)
+            {
+                if (text != marks[existing].Text) ReplaceMark(existing, marks[existing].WithText(text));
+            }
+            else
+            {
+                AddMark(new Mark(Tool.Text, new[] { anchor }, Colors[colorIndex], sizeIndex, text));
+            }
         }
 
         private void AddMark(Mark mark)
         {
-            marks.Add(mark);
+            int index = marks.Count;
+            Record(() => marks.Add(mark), () => marks.RemoveAt(index));
+        }
+
+        private void ReplaceMark(int index, Mark replacement)
+        {
+            var previous = marks[index];
+            Record(() => marks[index] = replacement, () => marks[index] = previous);
+        }
+
+        private void Record(Action apply, Action reverse)
+        {
+            apply();
+            edits.Push((apply, reverse));
             undone.Clear();
             UpdateToolbar();
         }
 
         private void Undo()
         {
+            if (origin.HasValue) return;
             FinishText();
-            if (marks.Count > 0)
+            if (edits.Count > 0)
             {
-                undone.Push(marks[marks.Count - 1]);
-                marks.RemoveAt(marks.Count - 1);
+                selectedRectangle = null;
+                var edit = edits.Pop();
+                edit.Reverse();
+                undone.Push(edit);
                 UpdateToolbar();
             }
         }
 
         private void Redo()
         {
+            if (origin.HasValue) return;
             FinishText();
             if (undone.Count > 0)
             {
-                marks.Add(undone.Pop());
+                selectedRectangle = null;
+                var edit = undone.Pop();
+                edit.Apply();
+                edits.Push(edit);
                 UpdateToolbar();
             }
         }
@@ -420,8 +614,14 @@ namespace Suixinjie
         private void ResetSelection()
         {
             FinishText(false);
+            origin = null;
+            boxDrag = null;
+            selectedRectangle = null;
+            stroke.Clear();
+            Capture = false;
             selection = Rectangle.Empty;
             marks.Clear();
+            edits.Clear();
             undone.Clear();
             Cursor = Cursors.Cross;
             UpdateToolbar();
@@ -429,7 +629,7 @@ namespace Suixinjie
 
         private void Complete(bool save)
         {
-            if (selection.IsEmpty) return;
+            if (selection.IsEmpty || origin.HasValue) return;
             FinishText();
             try
             {
